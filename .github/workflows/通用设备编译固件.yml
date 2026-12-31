@@ -287,56 +287,47 @@ jobs:
         if: ${{ !cancelled() }}
         run: df -hT
 
-      # 通过 ServerChan3 发送编译结果（成功/失败 + 配置名 + 运行链接）；未配 secret 则跳过
-      - name: Notify ServerChan3 (compile result)
+      - name: Notify ServerChan Max (compile result)
         if: ${{ always() }}
         env:
-          SERVERCHAN_SCKEY: ${{ secrets.SERVERCHAN_SCKEY }}
-          SERVERCHAN_UID: ${{ secrets.SERVERCHAN_UID }}
-          SERVERCHAN3_URL: ${{ secrets.SERVERCHAN3_URL }}
+          SERVERCHAN_MAX_KEY: ${{ secrets.SERVERCHAN_MAX_KEY }}
+          COMPILE_OK: ${{ steps.compile.outputs.status == 'success' || steps.compile.conclusion == 'success' }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
         run: |
-          if [ -n "$SERVERCHAN3_URL" ]; then
-            PUSH_URL="$SERVERCHAN3_URL"
-          else
-            if [ -z "$SERVERCHAN_SCKEY" ]; then echo "SERVERCHAN_SCKEY 未配置，跳过 ServerChan3 推送"; exit 0; fi
-            if [ -z "$SERVERCHAN_UID" ] && printf '%s' "$SERVERCHAN_SCKEY" | grep -Eq '^sctp[0-9]+t'; then
-              SERVERCHAN_UID="$(printf '%s' "$SERVERCHAN_SCKEY" | sed -E 's/^sctp([0-9]+)t.*/\1/')"
-            fi
-            if [ -z "$SERVERCHAN_UID" ]; then echo "SERVERCHAN_UID 未配置且无法从 sendkey 推导，跳过 ServerChan3 推送"; exit 0; fi
-            PUSH_URL="https://${SERVERCHAN_UID}.push.ft07.com/send/${SERVERCHAN_SCKEY}.send"
-          fi
-
-          STATUS="${{ steps.compile.outputs.status }}"
-          COMPILE_CONCLUSION="${{ steps.compile.conclusion }}"
-          if [ "$STATUS" = "success" ] || [ "$COMPILE_CONCLUSION" = "success" ]; then
-            TITLE="OpenWrt 编译成功 - ${{ env.DEVICE_NAME }}"
-            SHORT="配置 ${{ env.DEVICE_NAME }} 成功"
-          else
-            TITLE="OpenWrt 编译失败 - ${{ env.DEVICE_NAME }}"
-            SHORT="配置 ${{ env.DEVICE_NAME }} 失败"
-          fi
-          RUN_LINK="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-          DESP=$(printf '**配置**: `%s`\n\n**源码**: `%s`\n\n**结果**: %s\n\n**运行**: [#%s](%s)\n' \
-            "${{ env.DEVICE_NAME }}" \
-            "${{ inputs.source_branch }}" \
-            "$TITLE" \
-            "${{ github.run_number }}" \
-            "$RUN_LINK")
-          BODY=$(jq -n \
-            --arg title "$TITLE" \
-            --arg desp "$DESP" \
-            --arg short "$SHORT" \
-            '{title: $title, desp: $desp, short: $short, tags: "OpenWrt|GitHub Actions", template: "markdown"}')
-          HTTP_CODE=$(curl -s -o /tmp/serverchan3-response.json -w "%{http_code}" \
-            -X POST "$PUSH_URL" \
-            -H "Content-Type: application/json" \
-            -d "$BODY" || true)
-          RESPONSE_CODE=$(jq -r '.code // .errno // empty' /tmp/serverchan3-response.json 2>/dev/null || true)
-          if [ "$HTTP_CODE" = "200" ] && [ "$RESPONSE_CODE" = "0" ]; then
-            echo "ServerChan3 推送已发送"
-          else
-            echo "ServerChan3 推送未确认成功 (HTTP ${HTTP_CODE}, code ${RESPONSE_CODE:-unknown})"
-          fi
+          python3 -I - <<'PYTHON'
+          import http.client, json, os, re
+          env = os.environ
+          key = env.get("SERVERCHAN_MAX_KEY", "").strip()
+          match = re.fullmatch(r"scx-([1-9][0-9]{0,19})-[a-zA-Z0-9]{24}", key)
+          if not match:
+              print("::warning::未配置有效的 ServerChan Max 凭证，未发送编译通知")
+              raise SystemExit(0)
+          device = env.get("DEVICE_NAME", "OpenWrt")[:100]
+          verdict = "成功" if env["COMPILE_OK"] == "true" else "失败"
+          link = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}/actions/runs/{env['GITHUB_RUN_ID']}"
+          title = f"OpenWrt 编译{verdict} - {device}"[:100]
+          desp = (f"**配置**  `{device}`\n\n**源码**  `{env['SOURCE_BRANCH'][:200]}`\n\n"
+                  f"**结果**  {verdict}\n\n[查看运行 #{env['GITHUB_RUN_NUMBER']}]({link})")
+          body = json.dumps(dict(title=title, desp=desp, short=title, noip=True,
+                                 tags=["OpenWrt", "GitHub Actions"]), ensure_ascii=False).encode()
+          conn = http.client.HTTPSConnection(match[1] + ".max.ft07.com", timeout=10)
+          accepted = False
+          try:
+              conn.request("POST", "/v1/send", body,
+                           {"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+              resp = conn.getresponse()
+              if resp.status == 200:
+                  reply = json.loads(resp.read(16385))
+                  pid = reply.get("pushid")
+                  accepted = ("code" not in reply and "error" not in reply
+                              and bool(re.fullmatch(r"[1-9][0-9]{0,39}", str(pid)))
+                              and str(pid) == str(reply.get("message_id")))
+          except (OSError, ValueError, AttributeError, RecursionError, http.client.HTTPException):
+              pass
+          finally:
+              conn.close()
+          print("ServerChan Max 已受理" if accepted else "::warning::ServerChan Max 未确认受理，未重复发送")
+          PYTHON
 
       # 编译成功时，将 openwrt/bin 打包为 Artifact 供下载
       - name: Upload bin directory
